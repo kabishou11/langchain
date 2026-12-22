@@ -12,7 +12,7 @@ from typing_extensions import override
 
 from langchain_core.document_loaders.base import BaseLoader
 from langchain_core.documents import Document
-from langchain_core.embeddings import DeterministicFakeEmbedding
+from langchain_core.embeddings import DeterministicFakeEmbedding, Embeddings
 from langchain_core.indexing import InMemoryRecordManager, aindex, index
 from langchain_core.indexing.api import (
     IndexingException,
@@ -2964,3 +2964,111 @@ async def test_aindex_with_upsert_kwargs(
         # Check other arguments
         assert kwargs["batch_size"] == 100
         assert kwargs["vector_field"] == "embedding"
+
+
+class _TimeoutEmbeddings(Embeddings):
+    """Embeddings that raise a TimeoutError for a specific chunk."""
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if "new chunk" in texts:
+            raise TimeoutError("simulated embedding timeout")
+        return [[1.0] for _ in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return [1.0]
+
+
+def test_index_incremental_timeout_keeps_source_association(
+    record_manager: InMemoryRecordManager,
+) -> None:
+    """A failed run must not clear the source association of unchanged records."""
+    store = InMemoryVectorStore(_TimeoutEmbeddings())
+
+    def refresh(*texts: str):
+        docs = [
+            Document(page_content=t, metadata={"source": "manual"}) for t in texts
+        ]
+        return index(
+            docs,
+            record_manager,
+            store,
+            cleanup="incremental",
+            source_id_key="source",
+            key_encoder="sha256",
+        )
+
+    refresh("obsolete")
+    old_ids = record_manager.list_keys(group_ids=["manual"])
+    assert len(old_ids) == 1
+
+    with patch.object(
+        record_manager,
+        "get_time",
+        return_value=datetime(2021, 1, 2, tzinfo=UTC).timestamp(),
+    ):
+        with pytest.raises(TimeoutError):
+            refresh("obsolete", "new chunk")
+
+    assert record_manager.list_keys(group_ids=["manual"]) == old_ids
+
+    with patch.object(
+        record_manager,
+        "get_time",
+        return_value=datetime(2021, 1, 3, tzinfo=UTC).timestamp(),
+    ):
+        result = refresh("replacement")
+
+    assert result["num_deleted"] == 1
+    assert store.get_by_ids(old_ids) == []
+
+
+async def test_aindex_incremental_timeout_keeps_source_association(
+    arecord_manager: InMemoryRecordManager,
+) -> None:
+    """A failed run must not clear the source association of unchanged records."""
+    store = InMemoryVectorStore(_TimeoutEmbeddings())
+
+    async def refresh(*texts: str):
+        docs = [
+            Document(page_content=t, metadata={"source": "manual"}) for t in texts
+        ]
+        return await aindex(
+            docs,
+            arecord_manager,
+            store,
+            cleanup="incremental",
+            source_id_key="source",
+            key_encoder="sha256",
+        )
+
+    await refresh("obsolete")
+    old_ids = await arecord_manager.alist_keys(group_ids=["manual"])
+    assert len(old_ids) == 1
+
+    with patch.object(
+        arecord_manager,
+        "aget_time",
+        new=AsyncMock(return_value=datetime(2021, 1, 2, tzinfo=UTC).timestamp()),
+    ), patch.object(
+        arecord_manager,
+        "get_time",
+        return_value=datetime(2021, 1, 2, tzinfo=UTC).timestamp(),
+    ):
+        with pytest.raises(TimeoutError):
+            await refresh("obsolete", "new chunk")
+
+    assert await arecord_manager.alist_keys(group_ids=["manual"]) == old_ids
+
+    with patch.object(
+        arecord_manager,
+        "aget_time",
+        new=AsyncMock(return_value=datetime(2021, 1, 3, tzinfo=UTC).timestamp()),
+    ), patch.object(
+        arecord_manager,
+        "get_time",
+        return_value=datetime(2021, 1, 3, tzinfo=UTC).timestamp(),
+    ):
+        result = await refresh("replacement")
+
+    assert result["num_deleted"] == 1
+    assert await store.aget_by_ids(old_ids) == []
